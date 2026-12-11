@@ -1,0 +1,39 @@
+name: Run Devin principle review
+on:
+  workflow_run:
+    workflows: ["PR review requested"]
+    types: [completed]
+permissions: {}
+concurrency:
+  group: devin-review-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+jobs:
+  review:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment: devin-review
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - name: Load the trusted reviewer from the default-branch event commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          git init --quiet .
+          git fetch --quiet --depth=1 --no-tags "https://github.com/${GITHUB_REPOSITORY}.git" "$GITHUB_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git checkout --quiet --detach FETCH_HEAD
+      - name: Review the exact PR commit
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DEVIN_API_KEY: ${{ secrets.DEVIN_API_KEY }}
+          DEVIN_ORG_ID: ${{ vars.DEVIN_ORG_ID }}
+          DEVIN_PLAYBOOK_ID: ${{ vars.DEVIN_PLAYBOOK_ID }}
+          DEVIN_SKILL_NAME: ${{ vars.DEVIN_SKILL_NAME }}
+          DEVIN_SKILL_REPO: ${{ vars.DEVIN_SKILL_REPO }}
+        run: python3 -I scripts/github_gate.py
