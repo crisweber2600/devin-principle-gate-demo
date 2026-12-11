@@ -12,14 +12,14 @@ The branches `example/line-total-a` and `example/line-total-b` implement `line_t
 
 ## Replay the direct curl review
 
-The examples use Bash, Git, Python 3.10+, and curl 8.3+. GitHub setup also uses an authenticated `gh` CLI. Supply a short-lived Devin key through the environment and keep shell tracing off. Check the organization's Playbooks endpoint first.
+The examples use Bash, Git, Python 3.10+, and curl 8.3+. The GitHub setup uses its REST API and PyNaCl for secret encryption. Supply a short-lived Devin key through the environment and keep shell tracing off. Check the organization's Playbooks endpoint first.
 
 ```bash
 set -euo pipefail
 set +x
 : "${DEVIN_API_KEY:?Set DEVIN_API_KEY in the environment}"
 : "${DEVIN_ORG_ID:?Set the Devin organization ID}"
-curl --silent --show-error --output /dev/null --write-out '%{http_code}\n' \
+curl --disable --silent --show-error --output /dev/null --write-out '%{http_code}\n' \
   --variable %DEVIN_API_KEY --expand-header 'Authorization: Bearer {{DEVIN_API_KEY}}' \
   "https://api.devin.ai/v3/organizations/$DEVIN_ORG_ID/playbooks?first=1"
 ```
@@ -38,7 +38,7 @@ On an organization returning 200, reuse an existing `DEVIN_PLAYBOOK_ID` or run t
 unset DEVIN_SKILL_NAME DEVIN_SKILL_REPO
 DEVIN_PLAYBOOK_ID="$(
   python -c 'import json, pathlib, subprocess, sys; schema = json.loads(subprocess.check_output([sys.executable, "scripts/review.py", "--schema"])); print(json.dumps({"title": "Review integer monetary arithmetic", "body": pathlib.Path("review/playbook.md").read_text(encoding="utf-8"), "structured_output_schema": schema}))' |
-  curl --fail --silent --show-error --variable %DEVIN_API_KEY \
+  curl --disable --fail --silent --show-error --variable %DEVIN_API_KEY \
     --expand-header 'Authorization: Bearer {{DEVIN_API_KEY}}' \
     --json @- "https://api.devin.ai/v3/organizations/$DEVIN_ORG_ID/playbooks" |
   python -c 'import json, sys; print(json.load(sys.stdin)["playbook_id"])'
@@ -63,35 +63,80 @@ Run `python -m unittest discover -s tests` to check the local tests without cont
 
 ## Recreate the GitHub demo
 
-Use an unused repository name under your account. The following commands copy the source and the two example branches. Run the environment setup before opening the PRs.
+Run the blocks below in the same Bash shell. Export a GitHub token that can create and administer the new repository, and configure Git credentials for pushing its branches. The setup uses the `DEVIN_API_KEY` and `DEVIN_ORG_ID` from the previous section. Install PyNaCl in your active Python environment with `python -m pip install PyNaCl`.
+
+```bash
+set -euo pipefail
+set +x
+: "${GITHUB_TOKEN:?Export GITHUB_TOKEN for api.github.com}"
+: "${DEVIN_API_KEY:?Export DEVIN_API_KEY}"
+: "${DEVIN_ORG_ID:?Export DEVIN_ORG_ID}"
+
+github_api() {
+  local method="$1" path="$2"
+  shift 2
+  curl --disable --fail --silent --show-error --proto '=https' \
+    --variable %GITHUB_TOKEN --expand-header 'Authorization: Bearer {{GITHUB_TOKEN}}' \
+    --header 'Accept: application/vnd.github+json' --header 'X-GitHub-Api-Version: 2022-11-28' \
+    --request "$method" "$@" "https://api.github.com$path"
+}
+json_field() {
+  python -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"
+}
+json_fields() {
+  python -c 'import json, sys; print(json.dumps(dict(zip(sys.argv[1::2], sys.argv[2::2], strict=True))))' "$@"
+}
+```
+
+Choose an unused repository name. GitHub returns the new repository's full name, which subsequent API requests use.
 
 ```bash
 src=crisweber2600/devin-principle-gate-demo
-repo="$(gh api user --jq .login)/devin-gate-replay"
-git clone "https://github.com/$src.git" devin-gate-replay && cd devin-gate-replay
-gh repo create "$repo" --public
+name=devin-gate-replay
+git clone "https://github.com/$src.git" "$name"
+cd "$name"
+repo="$(python -c 'import json,sys; print(json.dumps({"name":sys.argv[1],"private":False}))' "$name" |
+  github_api POST /user/repos --json @- | json_field full_name)"
+api="/repos/$repo"
 git remote add demo "https://github.com/$repo.git"
 git push demo main
-gh api -X PATCH "repos/$repo" -f default_branch=main --silent
-env_api="repos/$repo/environments/devin-review"
-printf '%s' '{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}' |
-  gh api -X PUT "$env_api" --input - --silent
-gh api -X POST "$env_api/deployment-branch-policies" -f name=main -f type=branch --silent
-printf '%s' "$DEVIN_API_KEY" | gh secret set DEVIN_API_KEY --repo "$repo" --env devin-review
-gh variable set DEVIN_ORG_ID --body "$DEVIN_ORG_ID" --repo "$repo" --env devin-review
+github_api PATCH "$api" --json '{"default_branch":"main"}' >/dev/null
+
+env_api="$api/environments/devin-review"
+github_api PUT "$env_api" \
+  --json '{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}' >/dev/null
+github_api POST "$env_api/deployment-branch-policies" --json '{"name":"main","type":"branch"}' >/dev/null
+```
+
+Fetch the environment's public key and encrypt the Devin credential locally. GitHub receives the sealed value and its key ID.
+
+```bash
+github_api GET "$env_api/secrets/public-key" | python -c '
+import base64, json, os, sys
+from nacl.public import PublicKey, SealedBox
+key = json.load(sys.stdin)
+box = SealedBox(PublicKey(base64.b64decode(key["key"])))
+sealed = box.encrypt(os.environ["DEVIN_API_KEY"].encode())
+print(json.dumps({"encrypted_value": base64.b64encode(sealed).decode(), "key_id": key["key_id"]}))
+' | github_api PUT "$env_api/secrets/DEVIN_API_KEY" --json @- >/dev/null
+
+create_variable() {
+  json_fields name "$1" value "$2" | github_api POST "$env_api/variables" --json @- >/dev/null
+}
+create_variable DEVIN_ORG_ID "$DEVIN_ORG_ID"
 if [[ -n "${DEVIN_PLAYBOOK_ID:-}" ]]; then
-  gh variable set DEVIN_PLAYBOOK_ID --body "$DEVIN_PLAYBOOK_ID" --repo "$repo" --env devin-review
+  create_variable DEVIN_PLAYBOOK_ID "$DEVIN_PLAYBOOK_ID"
 else
-  gh variable set DEVIN_SKILL_NAME --body integer-money-review --repo "$repo" --env devin-review
-  gh variable set DEVIN_SKILL_REPO --body "$repo" --repo "$repo" --env devin-review
+  create_variable DEVIN_SKILL_NAME integer-money-review
+  create_variable DEVIN_SKILL_REPO "$repo"
 fi
 ```
 
-Require the gate on `main` and bind it to the GitHub Actions app. Both PRs start from the same baseline. Leave them open to inspect GitHub's merge decision.
+Require the GitHub Actions status on `main`, push both examples, and open their PRs.
 
 ```bash
-app_id="$(gh api apps/github-actions --jq .id)"
-gh api -X POST "repos/$repo/rulesets" --input - --silent <<JSON
+app_id="$(github_api GET /apps/github-actions | json_field id)"
+github_api POST "$api/rulesets" --json @- >/dev/null <<JSON
 {
   "name":"Require Devin review","target":"branch","enforcement":"active","bypass_actors":[],
   "conditions":{"ref_name":{"include":["refs/heads/main"],"exclude":[]}},
@@ -100,29 +145,63 @@ gh api -X POST "repos/$repo/rulesets" --input - --silent <<JSON
       "dismiss_stale_reviews_on_push":false,"require_code_owner_review":false,
       "require_last_push_approval":false,"required_review_thread_resolution":false}},
     {"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true,
-      "required_status_checks":[{"context":"devin/principle-review","integration_id":$app_id}]}}
+      "required_status_checks":[{"context":"devin/principle-review","integration_id":$app_id}]}},
+    {"type":"non_fast_forward"},{"type":"deletion"}
   ]
 }
 JSON
 for suffix in a b; do
   branch="example/line-total-$suffix"
-  git push demo "refs/remotes/origin/$branch:refs/heads/$branch"
-  gh pr create --repo "$repo" --base main --head "$branch" \
-    --title "Add line total calculation ($suffix)" --body "Implement line_total_cents and add example tests."
+  git switch --create "$branch" "origin/$branch"
+  git merge --no-edit main
+  git push demo "$branch"
+  json_fields head "$branch" base main title "Add line total calculation ($suffix)" \
+    body "Implement line_total_cents and add example tests." |
+    github_api POST "$api/pulls" --json @- | json_field html_url
 done
-gh api "repos/$repo/rules/branches/main" --jq '.[].type'
-gh pr list --repo "$repo" --json number,headRefName,mergeStateStatus,url
+git switch main
 ```
 
-To retry after restoring credentials or credits, identify the **Run Devin principle review** run for the PR using its job log or session link. Rerun that trusted workflow, then check the PR head status and merge state.
+Check the active rules, each PR's merge state, and its required status on the current commit. On this fresh repository, the example PRs are numbered 1 and 2. The status can be pending while Devin reviews the change.
 
 ```bash
-gh run list --repo "$repo" --workflow devin-review.yml --json databaseId,createdAt,url,conclusion
-: "${RUN_ID:?Set RUN_ID to the selected trusted run ID}"
-gh run rerun "$RUN_ID" --repo "$repo"
-gh run watch "$RUN_ID" --repo "$repo"
+github_api GET "$api/rules/branches/main" | python -m json.tool
+for number in 1 2; do
+  pr="$(github_api GET "$api/pulls/$number")"
+  head_sha="$(python -c 'import json,sys; print(json.load(sys.stdin)["head"]["sha"])' <<<"$pr")"
+  printf 'PR #%s merge state: %s\n' "$number" "$(json_field mergeable_state <<<"$pr")"
+  github_api GET "$api/commits/$head_sha/status" | python -c '
+import json, sys
+for status in json.load(sys.stdin)["statuses"]:
+    if status["context"] == "devin/principle-review":
+        print(status["state"], status["description"], status["target_url"])
+'
+done
+```
+
+To retry a review after restoring credentials or credits, match the required status's `target_url` to a run below. Rerun that workflow and poll until the new attempt completes. Then check the PR state again.
+
+```bash
+github_api GET "$api/actions/workflows/devin-review.yml/runs?per_page=20" | python -c '
+import json, sys
+for run in json.load(sys.stdin)["workflow_runs"]:
+    print(run["id"], run["status"], run["conclusion"], run["html_url"])
+'
+: "${RUN_ID:?Set RUN_ID from the required status URL}"
+run_api="$api/actions/runs/$RUN_ID"
+attempt="$(github_api GET "$run_api" | json_field run_attempt)"
+github_api POST "$run_api/rerun" >/dev/null
+while true; do
+  run="$(github_api GET "$run_api")"
+  if (( $(json_field run_attempt <<<"$run") > attempt )) &&
+     [[ "$(json_field status <<<"$run")" == completed ]]; then
+    json_field conclusion <<<"$run"
+    break
+  fi
+  sleep 10
+done
 ```
 
 Revoke the short-lived Devin key after testing. Future PRs need a replacement key to pass.
 
-See [Devin Playbook creation](https://docs.devin.ai/api-reference/v3/playbooks/post-organizations-playbooks), [Devin session creation](https://docs.devin.ai/api-reference/v3/sessions/post-organizations-sessions), and [GitHub required status checks](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-status-checks-before-merging).
+See [Devin Playbook creation](https://docs.devin.ai/api-reference/v3/playbooks/post-organizations-playbooks), [Devin session creation](https://docs.devin.ai/api-reference/v3/sessions/post-organizations-sessions), [GitHub Actions secrets](https://docs.github.com/en/rest/actions/secrets), and [GitHub required status checks](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-status-checks-before-merging).
