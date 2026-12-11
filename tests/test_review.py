@@ -97,6 +97,21 @@ class ReviewTests(unittest.TestCase):
         with self.assertRaises(review.ReviewError):
             run_session({**session, "skills": [{**invocation, "repo_origin": "other/repo"}]}, env)
 
+    def test_billing_quota_error_is_identified_without_echoing_private_detail(self):
+        problems = [
+            ({"error_code": "billing_restricted", "detail": "Secret text. Error: out_of_quota"}, True),
+            ({"error_code": "access_denied", "detail": "Secret text. Error: out_of_quota"}, False),
+            ({"error_code": "billing_restricted", "detail": "Secret text."}, False),
+        ]
+        for problem, identifies_quota in problems:
+            response = json.dumps(problem).encode() + b"\n403"
+            with self.subTest(problem=problem), \
+                    patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, response, b"")), \
+                    self.assertRaises(review.ReviewError) as caught:
+                review.request("https://api.devin.ai/v3/organizations/test/sessions", {"prompt": "x"})
+            self.assertEqual("out of quota" in str(caught.exception), identifies_quota)
+            self.assertNotIn("Secret text", str(caught.exception))
+
     def test_session_create_is_not_retried_and_errors_exclude_response_body(self):
         error = subprocess.CompletedProcess([], 0, b'{"secret":"do-not-log"}\n503', b"")
         with patch.object(subprocess, "run", return_value=error) as curl, \

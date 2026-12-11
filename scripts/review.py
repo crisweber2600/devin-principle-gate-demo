@@ -73,6 +73,15 @@ def request(url, payload=None):
             if not isinstance(value, dict):
                 raise ReviewError("Devin returned an unexpected response type.")
             return value
+        if result.returncode == 0 and status == b"403":
+            try:
+                problem = json.loads(body)
+            except (ValueError, UnicodeError):
+                problem = None
+            if (isinstance(problem, dict) and problem.get("error_code") == "billing_restricted"
+                    and isinstance(problem.get("detail"), str)
+                    and re.search(r"\bout_of_quota\b", problem["detail"])):
+                raise ReviewError("Devin refused the review because the organization is out of quota (HTTP 403).")
         retryable = result.returncode in (6, 7, 28, 52, 56) or status in (
             b"429", b"500", b"502", b"503", b"504")
         if not retryable or attempt + 1 == attempts:
