@@ -39,9 +39,9 @@ def finished(verdict="pass"):
             "playbook_id": "playbook-test", "structured_output": output(verdict)}
 
 
-def run_session(session, env=ENV):
+def run_session(session, env=ENV, pages=()):
     with patch.dict(os.environ, env, clear=True), \
-            patch.object(review, "request", side_effect=[CREATED, session]) as request, \
+            patch.object(review, "request", side_effect=[CREATED, session, *pages]) as request, \
             contextlib.redirect_stderr(io.StringIO()):
         report = review.run_review(base_sha=BASE, head_sha=HEAD, diff=DIFF)
         return report, request
@@ -80,10 +80,39 @@ class ReviewTests(unittest.TestCase):
     def test_rejects_incomplete_and_wrong_session(self):
         for revision in ({"playbook_id": "other"}, {"session_id": "other"},
                          {"structured_output": None}, {"status": "exit", "status_detail": None},
-                         {"status": "error"}, {"status_detail": "waiting_for_user"},
+                         {"status": "error"}, {"status": "suspended", "status_detail": "waiting_for_user"},
                          {"status_detail": "waiting_for_approval"}):
             with self.subTest(revision=revision), self.assertRaises(review.ReviewError):
                 run_session({**finished(), **revision})
+
+    def test_waiting_session_uses_final_message_from_last_page(self):
+        for verdict in ("pass", "fail"):
+            last = {"source": "devin", "message": f"Review done.\r\nREVIEW_COMPLETE {HEAD} {verdict}\r\n"}
+            pages = [{"items": [{"source": "user", "message": "Review the code."}],
+                      "has_next_page": True, "end_cursor": "some+/="},
+                     {"items": [last], "has_next_page": False}]
+            waiting = {**finished(verdict), "status_detail": "waiting_for_user"}
+            result, request = run_session(waiting, pages=pages)
+            self.assertEqual(result["verdict"], verdict)
+            self.assertIn(f"REVIEW_COMPLETE {HEAD} <verdict>", request.call_args_list[0].args[1]["prompt"])
+            self.assertTrue(request.call_args_list[3].args[0].endswith("messages?first=200&after=some%2B%2F%3D"))
+
+    def test_waiting_session_blocks_stale_user_or_missing_marker(self):
+        marker = f"REVIEW_COMPLETE {HEAD} pass"
+        first = {"source": "devin", "message": marker}
+        waiting = {**finished(), "status_detail": "waiting_for_user"}
+        for last in ({"source": "user", "message": marker},
+                     {"source": "devin", "message": f"REVIEW_COMPLETE {BASE} pass"},
+                     {"source": "devin", "message": f"REVIEW_COMPLETE {HEAD} fail"},
+                     {"source": "devin", "message": f"{marker}\nNeed clarification."}):
+            with self.subTest(last=last), self.assertRaises(review.ReviewError):
+                run_session(waiting, pages=[{"items": [first, last], "has_next_page": False}])
+        with self.assertRaises(review.ReviewError):
+            run_session(waiting, pages=[{"items": [first], "has_next_page": True}])
+        # A marker never replaces valid structured output or the correct Playbook.
+        for change in ({"structured_output": None}, {"playbook_id": "different"}):
+            with self.subTest(change=change), self.assertRaises(review.ReviewError):
+                run_session({**waiting, **change})
 
     def test_verifies_invocation_on_skill_fallback(self):
         env = {**ENV, "DEVIN_PLAYBOOK_ID": "", "DEVIN_SKILL_NAME": "money-review",
